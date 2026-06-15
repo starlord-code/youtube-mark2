@@ -1,6 +1,5 @@
-// 슬랙 YouTube 에이전트 — @멘션/DM 자연어 명령 처리
-// ANTHROPIC_API_KEY 있으면: Claude 에이전트(도구 자동 선택)
-// 없으면: 규칙기반 모드(검색/채널/트렌드) — 충전 불필요
+// 슬랙 YouTube 에이전트
+// 두뇌 우선순위: GEMINI_API_KEY(무료) → ANTHROPIC_API_KEY(Claude) → 없으면 규칙기반
 // Node 18+ (전역 fetch), 의존성: express
 'use strict';
 const express = require('express');
@@ -10,14 +9,18 @@ const PORT          = process.env.PORT || 3000;
 const YT_KEY        = process.env.YOUTUBE_API_KEY;
 const SIGNING       = process.env.SLACK_SIGNING_SECRET;
 const BOT_TOKEN     = process.env.SLACK_BOT_TOKEN;
+const GEMINI_KEY    = process.env.GEMINI_API_KEY;
+const GEMINI_MODEL  = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY;
 const MODEL         = process.env.CLAUDE_MODEL || 'claude-sonnet-4-6';
 const REGION        = process.env.YT_REGION || 'KR';
-const HAS_LLM       = !!ANTHROPIC_KEY;
+const HAS_GEMINI    = !!GEMINI_KEY;
+const HAS_CLAUDE    = !!ANTHROPIC_KEY;
+const BRAIN         = HAS_GEMINI ? 'gemini' : (HAS_CLAUDE ? 'claude' : 'rule');
 
 ['YOUTUBE_API_KEY','SLACK_SIGNING_SECRET','SLACK_BOT_TOKEN']
   .forEach(k => { if (!process.env[k]) console.warn('[warn] ' + k + ' 미설정'); });
-console.log(HAS_LLM ? '[mode] Claude 에이전트 모드' : '[mode] 규칙기반 모드 (ANTHROPIC_API_KEY 미설정)');
+console.log('[brain] ' + (BRAIN==='gemini' ? ('Gemini 모드 ('+GEMINI_MODEL+')') : BRAIN==='claude' ? ('Claude 모드 ('+MODEL+')') : '규칙기반 모드'));
 
 let BOT_USER_ID = null;
 const seenEvents = new Map();
@@ -103,15 +106,13 @@ async function trending(region, category){
   const j=await ytGet('videos',{part:'snippet,statistics,contentDetails',chart:'mostPopular',regionCode:region||REGION,videoCategoryId:categoryId,maxResults:10});
   return (j.items||[]).map(compactVideo); }
 
-// ===== 규칙기반 모드 (LLM 없이 동작) =====
+// ===== 규칙기반 =====
 async function ruleBasedAnswer(text){
   const t=(text||'').trim();
   if(!t) return '무엇을 도와드릴까요? 예) `브이로그 카메라 인기순 5개`, `슈카월드 채널 분석`, `오늘 트렌드`';
-  // 1) 영상 URL/ID
   const vid=parseVideoId(t);
   if(vid){ const v=await videosByIds([vid]); if(!v[0]) return '영상을 찾지 못했어요.'; const x=v[0];
     return `*<${x.url}|${x.title}>*\n채널 ${x.channel} · 조회 ${num(x.viewCount)} · 좋아요 ${num(x.likeCount)} · 댓글 ${num(x.commentCount)} · 참여율 ${engPct(x)}% · ${x.published}`; }
-  // 2) 채널
   const cidOrHandle=parseChannelId(t)||parseHandle(t);
   if(cidOrHandle || /채널/.test(t)){
     let q=cidOrHandle || t.replace(/채널|분석해줘|분석|해줘|알려줘|좀|줘/g,' ').replace(/\s+/g,' ').trim() || t;
@@ -121,13 +122,11 @@ async function ruleBasedAnswer(text){
     if(info.topVideos&&info.topVideos.length) s+='\n\n*인기 영상*\n'+info.topVideos.slice(0,5).map(v=>`• <${v.url}|${v.title}> — 조회 ${num(v.viewCount)} · 참여율 ${engPct(v)}%`).join('\n');
     return s;
   }
-  // 3) 트렌드
   if(/트렌드|인기\s*급상승|급상승|요즘\s*핫|핫한/.test(t)){
     const list=await trending(REGION,null);
     if(!list.length) return '트렌드를 가져오지 못했어요.';
     return `*인기 급상승 (${REGION})*\n`+list.slice(0,8).map((v,i)=>`${i+1}. <${v.url}|${v.title}> — ${v.channel} · 조회 ${num(v.viewCount)} · 참여율 ${engPct(v)}%`).join('\n');
   }
-  // 4) 기본: 키워드 검색
   let order='relevance'; if(/인기순|조회수/.test(t)) order='viewCount'; if(/최신|최근/.test(t)) order='date';
   let q=t.replace(/인기순|조회수순|조회수|최신순|최신|최근|검색(해줘|해)?|찾아(줘|봐)?|영상|보여줘|알려줘|개\b|\d+개|좀|줘/g,' ').replace(/\s+/g,' ').trim() || t;
   const vids=await searchVideos(q,6,order,REGION);
@@ -135,18 +134,19 @@ async function ruleBasedAnswer(text){
   return `*"${q}" 검색 결과*\n`+vids.map((v,i)=>`${i+1}. <${v.url}|${v.title}> — ${v.channel} · 조회 ${num(v.viewCount)} · 참여율 ${engPct(v)}% · ${v.published}`).join('\n');
 }
 
-// ===== Claude 에이전트 모드 =====
-const TOOLS=[
+// ===== 공통 도구 정의 =====
+const TOOLDEFS=[
   { name:'search_videos', description:'유튜브에서 키워드로 영상을 검색한다. 조회수·좋아요·댓글·참여율 통계를 포함해 반환.',
-    input_schema:{type:'object',properties:{ query:{type:'string'}, order:{type:'string',enum:['relevance','viewCount','date','rating']}, max_results:{type:'integer'}, region:{type:'string'} }, required:['query']} },
+    parameters:{type:'object',properties:{ query:{type:'string'}, order:{type:'string',enum:['relevance','viewCount','date','rating']}, max_results:{type:'integer'}, region:{type:'string'} }, required:['query']} },
   { name:'video_details', description:'특정 영상의 상세 통계를 가져온다.',
-    input_schema:{type:'object',properties:{ video:{type:'string',description:'영상 URL 또는 11자리 ID'} }, required:['video']} },
+    parameters:{type:'object',properties:{ video:{type:'string',description:'영상 URL 또는 11자리 ID'} }, required:['video']} },
   { name:'channel_info', description:'채널의 구독자·총조회수·영상수·인기영상 Top5를 가져온다.',
-    input_schema:{type:'object',properties:{ channel:{type:'string',description:'채널명, @핸들, 채널 ID, URL'} }, required:['channel']} },
+    parameters:{type:'object',properties:{ channel:{type:'string',description:'채널명, @핸들, 채널 ID, URL'} }, required:['channel']} },
   { name:'trending', description:'지역(및 카테고리)별 인기 급상승 영상 Top10.',
-    input_schema:{type:'object',properties:{ region:{type:'string'}, category:{type:'string'} }} }
+    parameters:{type:'object',properties:{ region:{type:'string'}, category:{type:'string'} }} }
 ];
 async function executeTool(name, input){
+  input=input||{};
   if(name==='search_videos') return { videos: await searchVideos(input.query, input.max_results, input.order, input.region) };
   if(name==='video_details'){ const id=parseVideoId(input.video); if(!id) return {error:'영상 ID 인식 실패'}; const v=await videosByIds([id]); return v[0]||{error:'영상을 찾지 못함'}; }
   if(name==='channel_info') return await channelInfo(input.channel);
@@ -157,17 +157,62 @@ function systemPrompt(){
   const today=new Date().toISOString().slice(0,10);
   return '너는 슬랙에서 동작하는 유튜브 리서치 어시스턴트다. 오늘은 '+today+', 기본 지역은 '+REGION+'. '
     +'한국어 요청을 이해하고 반드시 제공된 도구로 실제 데이터를 가져와 답한다. 수치를 지어내지 마라. '
-    +'답변은 슬랙용으로 간결하게. 영상은 <URL|제목> 형식, 핵심 지표(조회수·참여율·업로드일)를 한 줄 요약. 목록은 5~8개. 표 대신 짧은 불릿.';
+    +'답변은 슬랙용으로 간결하게. 영상 링크는 <URL|제목> 형식, 핵심 지표(조회수·참여율·업로드일)를 한 줄 요약. 목록은 5~8개. 마크다운 표 대신 짧은 불릿/줄바꿈을 쓴다.';
 }
+function toolErr(e){ return { error:(e.reason==='quotaExceeded'?'YouTube 할당량 소진(자정 리셋)':e.message) }; }
+
+// ===== Gemini =====
+async function geminiCall(contents){
+  const url='https://generativelanguage.googleapis.com/v1beta/models/'+GEMINI_MODEL+':generateContent';
+  const r=await fetch(url,{ method:'POST',
+    headers:{ 'content-type':'application/json','x-goog-api-key':GEMINI_KEY },
+    body:JSON.stringify({
+      systemInstruction:{ parts:[{ text:systemPrompt() }] },
+      contents,
+      tools:[{ functionDeclarations:TOOLDEFS }],
+      toolConfig:{ functionCallingConfig:{ mode:'AUTO' } },
+      generationConfig:{ maxOutputTokens:1500, temperature:0.4 }
+    }) });
+  const j=await r.json();
+  if(!r.ok) throw new Error('Gemini API 오류: '+((j.error&&j.error.message)||r.status));
+  return j;
+}
+async function geminiAnswer(userText){
+  const contents=[{ role:'user', parts:[{ text:userText }] }];
+  for(let step=0; step<6; step++){
+    const j=await geminiCall(contents);
+    const cand=(j.candidates||[])[0];
+    const parts=(cand && cand.content && cand.content.parts) || [];
+    const calls=parts.filter(p=>p.functionCall);
+    if(calls.length){
+      contents.push({ role:'model', parts });
+      const respParts=[];
+      for(const p of calls){ const fc=p.functionCall; let out;
+        try{ out=await executeTool(fc.name, fc.args||{}); }catch(e){ out=toolErr(e); }
+        const resp=(out && typeof out==='object' && !Array.isArray(out)) ? out : { result: out };
+        const fr={ name:fc.name, response:resp }; if(fc.id) fr.id=fc.id;
+        respParts.push({ functionResponse:fr });
+      }
+      contents.push({ role:'user', parts:respParts });
+      continue;
+    }
+    const text=parts.filter(p=>p.text).map(p=>p.text).join('\n').trim();
+    return text || '표시할 내용이 없어요.';
+  }
+  return '요청이 복잡해서 정리하지 못했어요. 조금 더 구체적으로 물어봐 주세요.';
+}
+
+// ===== Claude =====
 async function anthropic(messages){
+  const tools=TOOLDEFS.map(t=>({ name:t.name, description:t.description, input_schema:t.parameters }));
   const r=await fetch('https://api.anthropic.com/v1/messages',{ method:'POST',
     headers:{ 'content-type':'application/json','x-api-key':ANTHROPIC_KEY,'anthropic-version':'2023-06-01' },
-    body:JSON.stringify({ model:MODEL, max_tokens:1500, system:systemPrompt(), tools:TOOLS, messages }) });
+    body:JSON.stringify({ model:MODEL, max_tokens:1500, system:systemPrompt(), tools, messages }) });
   const j=await r.json();
   if(!r.ok) throw new Error('Claude API 오류: '+((j.error&&j.error.message)||r.status));
   return j;
 }
-async function llmAnswer(userText){
+async function claudeAnswer(userText){
   const messages=[{ role:'user', content:userText }];
   for(let step=0; step<6; step++){
     const resp=await anthropic(messages);
@@ -175,8 +220,7 @@ async function llmAnswer(userText){
       messages.push({ role:'assistant', content:resp.content });
       const results=[];
       for(const block of resp.content){ if(block.type==='tool_use'){
-        let out; try{ out=await executeTool(block.name, block.input||{}); }
-        catch(e){ out={ error:(e.reason==='quotaExceeded'?'YouTube 할당량 소진(자정 리셋)':e.message) }; }
+        let out; try{ out=await executeTool(block.name, block.input||{}); }catch(e){ out=toolErr(e); }
         let payload=JSON.stringify(out); if(payload.length>14000) payload=payload.slice(0,14000);
         results.push({ type:'tool_result', tool_use_id:block.id, content:payload }); } }
       messages.push({ role:'user', content:results });
@@ -185,10 +229,14 @@ async function llmAnswer(userText){
     const text=(resp.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
     return text || '표시할 내용이 없어요.';
   }
-  return '요청이 복잡해서 정리하지 못했어요. 조금 더 구체적으로 물어봐 주세요.';
+  return '요청이 복잡해서 정리하지 못했어요.';
 }
 
-async function runAgent(userText){ return HAS_LLM ? llmAnswer(userText) : ruleBasedAnswer(userText); }
+async function runAgent(userText){
+  if(BRAIN==='gemini') return geminiAnswer(userText);
+  if(BRAIN==='claude') return claudeAnswer(userText);
+  return ruleBasedAnswer(userText);
+}
 
 // ===== Slack =====
 async function slackPost(channel, text, thread_ts){
@@ -242,6 +290,6 @@ app.post('/slack/youtube', verifySlack, async (req, res) => {
   }catch(e){ try{ await fetch(req.body.response_url,{ method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ response_type:'ephemeral', text:'오류: '+e.message }) }); }catch(_){} }
 });
 
-app.get('/', (_q,res)=>res.send('YouTube Slack agent is running. mode='+(HAS_LLM?'LLM':'rule-based')));
-app.get('/health', (_q,res)=>res.json({ ok:true, mode:HAS_LLM?'llm':'rule-based' }));
+app.get('/', (_q,res)=>res.send('YouTube Slack agent is running. brain='+BRAIN));
+app.get('/health', (_q,res)=>res.json({ ok:true, brain:BRAIN }));
 app.listen(PORT, ()=>{ console.log('agent listening on :'+PORT); initBot(); });
